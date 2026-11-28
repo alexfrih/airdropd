@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target
+**/target
+
+# Optional local reference checkouts
+/owl/
+/vendor/
+
+# Packet captures / logs / scratch
+*.cap
+*.pcap
+*.pcapng
+*.log
+/tmp-*

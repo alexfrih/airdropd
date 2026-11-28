@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airdropd-tray",
+    "crates/filin-rs",
+    "crates/luftlift-rs",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/alexfrih/airdropd"
+description = "airdropd — native AirDrop receiver daemon and desktop tray for Linux over stock 5 GHz Wi-Fi"
+
+# Shared dependency versions.
+[workspace.dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"

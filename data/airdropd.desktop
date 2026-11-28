@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=airdropd
+Comment=Native AirDrop receiver for Linux
+Exec=airdropd-tray
+Icon=airdropd
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true

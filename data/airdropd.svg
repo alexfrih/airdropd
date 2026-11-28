@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>airdropd</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#10121a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#2898ff" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#0a84ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orb" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2ca0ff"/>
+      <stop offset="100%" stop-color="#0070f3"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#plate)" stroke="#ffffff" stroke-opacity="0.11" stroke-width="1.5"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#glow)"/>
+  <circle cx="64" cy="64" r="39" fill="url(#orb)"/>
+  <g fill="none" stroke="#ffffff" stroke-width="5.2" stroke-linecap="round">
+    <path d="M 46.6 85.4 A 26.0 26.0 0 1 1 81.4 85.4"/>
+    <path d="M 51.6 79.9 A 18.5 18.5 0 1 1 76.4 79.9"/>
+    <path d="M 56.6 74.3 A 11.0 11.0 0 1 1 71.4 74.3"/>
+  </g>
+  <circle cx="64" cy="66.2" r="4.5" fill="#ffffff"/>
+</svg>

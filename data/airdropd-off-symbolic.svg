@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">
+  <style id="current-color-scheme" type="text/css">
+    .ColorScheme-Text { color: #2e3436; }
+  </style>
+  <g class="ColorScheme-Text" stroke="currentColor" fill="none">
+    <g opacity="0.38">
+      <circle cx="12" cy="13" r="1.9" fill="currentColor" stroke="none"/>
+      <path d="M8.6 15.8A4.6 4.6 0 1 1 15.4 15.8" stroke-width="2" stroke-linecap="round"/>
+      <path d="M6.1 18.0A7.8 7.8 0 1 1 17.9 18.0" stroke-width="2" stroke-linecap="round"/>
+      <path d="M3.7 20.1A10.9 10.9 0 1 1 20.3 20.1" stroke-width="2" stroke-linecap="round"/>
+    </g>
+    <line x1="3.6" y1="3.6" x2="20.4" y2="20.4" stroke-width="2.1" stroke-linecap="round" opacity="0.92"/>
+  </g>
+</svg>
