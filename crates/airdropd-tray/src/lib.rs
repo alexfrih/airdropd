@@ -1172,7 +1172,9 @@ mod tests {
         // and A > 0 (first byte is alpha, not red).
         let opaque_pixels = active
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255 && px[3] == 255)
             .count();
         assert!(opaque_pixels > 100, "expected crisp white ARGB32 glyph");

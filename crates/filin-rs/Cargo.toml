@@ -15,7 +15,6 @@ path = "src/main.rs"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 clap.workspace = true
 libc = { workspace = true }
 # JSON serialization for the localhost introspection HTTP API (see
