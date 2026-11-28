@@ -4,9 +4,13 @@
 
 # airdropd
 
-**Native AirDrop receiver for Linux.** Receive photos, videos, and files
-directly from iPhone and Mac over 5 GHz Wi-Fi — stock Linux kernel, no patches,
-native desktop tray.
+**Native Apple AirDrop receiver for Linux (AWDL).** Receive photos, videos, and
+files directly from iPhone and Mac over 5 GHz Wi-Fi — stock Linux kernel, no
+kernel patches, native desktop tray.
+
+[![CI](https://github.com/alexfrih/airdropd/actions/workflows/ci.yml/badge.svg)](https://github.com/alexfrih/airdropd/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/alexfrih/airdropd?color=0a84ff)](https://github.com/alexfrih/airdropd/releases/latest)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 *Unofficial. Not made by, affiliated with, or endorsed by Apple Inc. AirDrop,
 iPhone, Mac, macOS, and iOS are trademarks of Apple Inc.*
@@ -18,14 +22,15 @@ iPhone, Mac, macOS, and iOS are trademarks of Apple Inc.*
 
 </div>
 
-## Why this exists
+## Receive AirDrop on Linux from iPhone and Mac
 
-Receiving AirDrop on Linux usually meant compiling out-of-tree kernel patches,
-stuck 2.4 GHz transfers, or broken uploads on modern iOS (stored `x-dvzip`
-blocks, missing HTTP `0`-chunk terminators, IPv6 privacy addresses, and Intel
-LAR locking out 5 GHz channels).
+Receiving Apple AirDrop on Linux usually meant compiling out-of-tree kernel
+patches, stuck 2.4 GHz transfers, or broken uploads with Python OpenDrop / OWL
+on modern iOS (stored `x-dvzip` blocks, missing HTTP `0`-chunk terminators,
+IPv6 privacy addresses, and Intel LAR locking out 5 GHz channels).
 
-**`airdropd`** fixes all of those on a **stock Linux kernel** in pure Rust:
+**`airdropd`** is a modern Rust OpenDrop & OWL alternative that runs on a
+**stock Linux kernel**:
 
 - **Stock-kernel 5 GHz AWDL:** unlocks Intel LAR via an active scan, keeps the
   radio open across handoff, and joins an `HT40+` IBSS cell on AWDL's BSSID for
@@ -40,12 +45,24 @@ LAR locking out 5 GHz channels).
   light/dark `-symbolic` icons, and clickable desktop notifications (**Open** /
   **Folder**, or **Accept** / **Decline**).
 
-## Install
+## Install on Arch Linux, Ubuntu, and Fedora
 
 Requires Linux (`systemd`, NetworkManager, `iw`, `iproute2`), a stable Rust
-toolchain, GTK 4 headers (`libgtk-4-dev` / `gtk4` / `gtk4-devel`), and
-`pkg-config`. Optional: `notify-send` (`libnotify`) for notifications and
-interactive confirmation prompts.
+toolchain, GTK 4 development headers, and `pkg-config` (optional: `libnotify`
+for clickable notifications and **Ask First** prompts):
+
+```sh
+# Ubuntu / Debian
+sudo apt install libgtk-4-dev libpcap-dev pkg-config libnotify-bin
+
+# Arch Linux / CachyOS
+sudo pacman -S gtk4 libpcap pkgconf libnotify
+
+# Fedora
+sudo dnf install gtk4-devel libpcap-devel pkgconf-pkg-config libnotify
+```
+
+Build and install the daemon and tray:
 
 ```sh
 git clone https://github.com/alexfrih/airdropd.git
