@@ -742,10 +742,7 @@ pub mod awdl {
             if offset < body.len() {
                 offset += (4 - ((14 + sub_len) % 4)) % 4;
             }
-            match decapsulate_data_frame(sub_body, src, dst) {
-                Ok(frame) => out.push(frame),
-                Err(err) => return Err(err),
-            }
+            out.push(decapsulate_data_frame(sub_body, src, dst)?);
         }
         Ok(out)
     }
