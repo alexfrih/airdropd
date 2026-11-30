@@ -8,7 +8,6 @@
 files directly from iPhone and Mac over 5 GHz Wi-Fi — stock Linux kernel, no
 kernel patches, native desktop tray.
 
-[![CI](https://github.com/alexfrih/airdropd/actions/workflows/ci.yml/badge.svg)](https://github.com/alexfrih/airdropd/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alexfrih/airdropd?color=0a84ff)](https://github.com/alexfrih/airdropd/releases/latest)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
