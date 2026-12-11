@@ -144,6 +144,14 @@ Probe monitor capability without root: `./target/release/filin -i <iface> --chec
 | **Atheros `carl9170` USB** | Verified | Standalone plain monitor mode on ch 44 |
 | **Realtek `rtw88`** (e.g. 8822bu) | Unsupported | Firmware drops injected 802.11 data frames |
 
+Apple Silicon Macs whose `brcmfmac` kernel exposes native AWDL use the
+firmware-native `awdl0` backend when the `brcmfmac-awdl-dkms` helper package
+from [`omdrop-awdl`](https://github.com/netmojo-systems/omdrop-awdl) is
+installed. This path requires the connected Wi-Fi channel to be represented in
+the AWDL schedule: channels 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, or 161.
+It refuses DFS channel 52 because the radio schedule would otherwise leave the
+infrastructure channel and drop the Wi-Fi connection.
+
 ### Desktop environments
 
 `airdropd-tray` ships freedesktop `-symbolic` status icons (auto-tinted on both
