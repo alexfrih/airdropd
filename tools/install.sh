@@ -46,7 +46,7 @@ if [ ! -e /etc/airdropd/airdropd.env ]; then
     cat > /etc/airdropd/airdropd.env <<EOF
 # airdropd.service settings. Run "sudo systemctl restart airdropd" after a change.
 RECEIVER_USER=$user
-RECEIVER_NAME=$(hostname)
+RECEIVER_NAME=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo airdropd)
 WIFI_IFACE=$(for d in /sys/class/net/*/phy80211; do basename "$(dirname "$d")"; break; done)
 OUTPUT_DIR=$home/Downloads
 FLAGS=6
