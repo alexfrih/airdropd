@@ -17,7 +17,8 @@ set -uo pipefail
 
 WIFI_IFACE=${WIFI_IFACE:-wlan0}
 RECEIVER_USER=${RECEIVER_USER:-}
-RECEIVER_NAME=${RECEIVER_NAME:-$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo airdropd)}
+RECEIVER_NAME=${RECEIVER_NAME:-$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)}
+RECEIVER_NAME=${RECEIVER_NAME:-airdropd}
 RECEIVER_MODEL=${RECEIVER_MODEL:-MacBookPro}
 FLAGS=${FLAGS:-6}
 OUTPUT_DIR=${OUTPUT_DIR:-}
@@ -96,62 +97,68 @@ OUTPUT_DIR=${OUTPUT_DIR:-$user_home/Downloads}
 # luftlift runs as the user, so it lives in the user's tree and is updated
 # without root. filin runs as root and stays root-owned.
 LUFTLIFT_BIN=${LUFTLIFT_BIN:-$user_home/.local/lib/airdropd/luftlift}
-[ -x "$BIN_DIR/filin" ] || die "filin not found in $BIN_DIR" 2
 [ -x "$LUFTLIFT_BIN" ] || die "luftlift not found at $LUFTLIFT_BIN" 2
 [ -e "/sys/class/net/$WIFI_IFACE/phy80211" ] || die "$WIFI_IFACE is not a Wi-Fi interface" 2
 
 # Apple Silicon's Broadcom firmware can expose AWDL as a native awdl0 netdev
 # through the Aurora brcmfmac driver. That path does not provide a monitor
 # interface for filin, so let the native AWDL helpers own the radio and run the
-# same luftlift receiver directly on awdl0. Other adapters keep using the
-# userspace AWDL implementation below.
-if [ -r /sys/module/brcmfmac/parameters/awdl ]; then
-  NATIVE_AWDL_DIR=${NATIVE_AWDL_DIR:-/usr/lib/omdrop}
-  NATIVE_AWDL="$NATIVE_AWDL_DIR/omdrop-discoverable"
-  NATIVE_AWDL_UP="$NATIVE_AWDL_DIR/awdl-up"
-  [ -x "$NATIVE_AWDL" ] && [ -x "$NATIVE_AWDL_UP" ] || die "native Broadcom AWDL is available in this kernel; install brcmfmac-awdl-dkms for its radio helpers" 2
-  log "using firmware-native AWDL on $WIFI_IFACE"
-  "$NATIVE_AWDL_UP" || die "could not prepare firmware-native AWDL; check the Wi-Fi channel and radio logs"
-  "$NATIVE_AWDL" start 0 || die "could not start firmware-native AWDL"
-  native_awdl_started=1
-  native_cleanup() {
-    set +e
-    if [ -n "$luftlift_pid" ]; then
-      kill "$luftlift_pid" 2>/dev/null
-      wait "$luftlift_pid" 2>/dev/null
-    fi
-    if [ "$native_awdl_started" = 1 ]; then
-      "$NATIVE_AWDL" stop >/dev/null 2>&1
-    fi
-  }
-  trap native_cleanup EXIT
-  trap 'exit 0' INT TERM
+# same luftlift receiver directly on awdl0. Other adapters (or brcmfmac with
+# awdl=0) keep using the userspace AWDL implementation below.
+wifi_driver=$(basename "$(readlink -f "/sys/class/net/$WIFI_IFACE/device/driver" 2>/dev/null)" 2>/dev/null || true)
+awdl_param=$(cat /sys/module/brcmfmac/parameters/awdl 2>/dev/null || true)
+case "$wifi_driver:$awdl_param" in
+  brcmfmac*:""|brcmfmac*:0|brcmfmac*:N|brcmfmac*:n) ;;
+  brcmfmac*:*)
+    NATIVE_AWDL_DIR=${NATIVE_AWDL_DIR:-/usr/lib/omdrop}
+    NATIVE_AWDL="$NATIVE_AWDL_DIR/omdrop-discoverable"
+    NATIVE_AWDL_UP="$NATIVE_AWDL_DIR/awdl-up"
+    [ -x "$NATIVE_AWDL" ] && [ -x "$NATIVE_AWDL_UP" ] || die "native Broadcom AWDL is available in this kernel; install brcmfmac-awdl-dkms for its radio helpers" 2
+    log "using firmware-native AWDL on $WIFI_IFACE"
+    "$NATIVE_AWDL_UP" || die "could not prepare firmware-native AWDL; check the Wi-Fi channel and radio logs"
+    "$NATIVE_AWDL" start 0 || die "could not start firmware-native AWDL"
+    native_awdl_started=1
+    native_cleanup() {
+      set +e
+      if [ -n "$luftlift_pid" ]; then
+        kill "$luftlift_pid" 2>/dev/null
+        wait "$luftlift_pid" 2>/dev/null
+      fi
+      if [ "$native_awdl_started" = 1 ]; then
+        "$NATIVE_AWDL" stop >/dev/null 2>&1
+      fi
+    }
+    trap native_cleanup EXIT
+    trap 'exit 0' INT TERM
 
-  runuser -u "$RECEIVER_USER" -- mkdir -p -- "$OUTPUT_DIR" || die "cannot create $OUTPUT_DIR"
-  uid=$(id -u "$RECEIVER_USER")
-  user_lang=${LANG:-}
-  if [ -z "$user_lang" ] && [ -f "$user_home/.config/locale.conf" ]; then
-    user_lang=$(awk -F= '$1=="LANG"{gsub(/["\r]/,"",$2); print $2; exit}' "$user_home/.config/locale.conf" 2>/dev/null || true)
-  fi
-  if [ -z "$user_lang" ] && [ -f /etc/locale.conf ]; then
-    user_lang=$(awk -F= '$1=="LANG"{gsub(/["\r]/,"",$2); print $2; exit}' /etc/locale.conf 2>/dev/null || true)
-  fi
-  luftlift_args=(-i awdl0 receive -o "$OUTPUT_DIR" -n "$RECEIVER_NAME" -m "$RECEIVER_MODEL" -F "$FLAGS")
-  if [ "$CONFIRM_INCOMING" = 1 ]; then
-    luftlift_args+=(--confirm)
-  fi
-  runuser -u "$RECEIVER_USER" -- env \
-    HOME="$user_home" \
-    LANG="${user_lang:-C.UTF-8}" \
-    RUST_LOG="${LUFTLIFT_LOG:-luftlift_rs=info}" \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-    XDG_RUNTIME_DIR="/run/user/$uid" \
-    "$LUFTLIFT_BIN" "${luftlift_args[@]}" &
-  luftlift_pid=$!
-  log "receiving as \"$RECEIVER_NAME\" ($RECEIVER_MODEL) into $OUTPUT_DIR on awdl0"
-  wait "$luftlift_pid" || die "luftlift exited"
-  exit 0
-fi
+    runuser -u "$RECEIVER_USER" -- mkdir -p -- "$OUTPUT_DIR" || die "cannot create $OUTPUT_DIR"
+    uid=$(id -u "$RECEIVER_USER")
+    user_lang=${LANG:-}
+    if [ -z "$user_lang" ] && [ -f "$user_home/.config/locale.conf" ]; then
+      user_lang=$(awk -F= '$1=="LANG"{gsub(/["\r]/,"",$2); print $2; exit}' "$user_home/.config/locale.conf" 2>/dev/null || true)
+    fi
+    if [ -z "$user_lang" ] && [ -f /etc/locale.conf ]; then
+      user_lang=$(awk -F= '$1=="LANG"{gsub(/["\r]/,"",$2); print $2; exit}' /etc/locale.conf 2>/dev/null || true)
+    fi
+    luftlift_args=(-i awdl0 receive -o "$OUTPUT_DIR" -n "$RECEIVER_NAME" -m "$RECEIVER_MODEL" -F "$FLAGS")
+    if [ "$CONFIRM_INCOMING" = 1 ]; then
+      luftlift_args+=(--confirm)
+    fi
+    runuser -u "$RECEIVER_USER" -- env \
+      HOME="$user_home" \
+      LANG="${user_lang:-C.UTF-8}" \
+      RUST_LOG="${LUFTLIFT_LOG:-luftlift_rs=info}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      XDG_RUNTIME_DIR="/run/user/$uid" \
+      "$LUFTLIFT_BIN" "${luftlift_args[@]}" &
+    luftlift_pid=$!
+    log "receiving as \"$RECEIVER_NAME\" ($RECEIVER_MODEL) into $OUTPUT_DIR on awdl0"
+    wait "$luftlift_pid" || die "luftlift exited"
+    exit 0
+    ;;
+esac
+
+[ -x "$BIN_DIR/filin" ] || die "filin not found in $BIN_DIR" 2
 
 phy=$(basename "$(readlink -f "/sys/class/net/$WIFI_IFACE/phy80211")")
 sta_mac=$(cat "/sys/class/net/$WIFI_IFACE/address")
