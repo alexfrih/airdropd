@@ -87,6 +87,15 @@ fn main() -> anyhow::Result<()> {
             Err(filin_rs::runtime::Error::UnsupportedAdapter(msg)) => {
                 return Err(anyhow::anyhow!("unusable monitor adapter: {msg}"));
             }
+            // In -F (fixed_radio) mode, an unknown or mismatched wiphy channel
+            // must exit safely rather than retrying blindly.
+            Err(filin_rs::runtime::Error::Channel) if config.fixed_radio => {
+                return Err(anyhow::anyhow!(
+                    "fixed-radio channel {} is not confirmed active on {}; exiting safely",
+                    config.anchor_channel,
+                    config.monitor_iface
+                ));
+            }
             Err(err) => tracing::warn!(
                 ?err,
                 iface = %config.monitor_iface,

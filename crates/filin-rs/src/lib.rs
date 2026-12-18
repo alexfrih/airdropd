@@ -1,3 +1,5 @@
+pub mod fixed_channel;
+
 pub mod radiotap {
     #[derive(Debug, PartialEq, Eq)]
     pub struct RadiotapHeader<'a> {
@@ -1986,6 +1988,11 @@ pub mod schedule {
     /// 149 (which otherwise stalls the AX201 IBSS TX queue in HW retries).
     pub const FIXED_HEARD_WINDOW_US: u64 = 16 * TU_US;
 
+    /// How long a peer's advertised channel sequence remains fresh enough to
+    /// allow schedule-aligned TX in `-F` mode even if >16.4 ms elapsed since
+    /// the last RX frame (e.g. a delayed TCP ACK during bulk upload).
+    pub const FIXED_SCHEDULE_FRESH_US: u64 = 1_500_000;
+
     /// Unicast gate for -F. The radio never leaves our channel, so the only
     /// question is whether the peer is on it now, and having just heard it
     /// says so whatever clock it keeps. The computed slot needs the peer's
@@ -2005,6 +2012,43 @@ pub mod schedule {
         } else {
             DataSendDecision::Hold
         }
+    }
+
+    /// Schedule-aware unicast gate for `-F`:
+    /// 1. Always permits immediate TX if the peer was heard within
+    ///    [`FIXED_HEARD_WINDOW_US`] (16.4 ms), even before clock sync.
+    /// 2. If the peer was heard recently (<= [`FIXED_SCHEDULE_FRESH_US`]) and
+    ///    either puts `anchor_channel` in all 16 slots OR we are synced to an
+    ///    external master and the current guard-free EAW slot has
+    ///    `anchor_channel` in the peer's sequence, permit continuous TX without
+    ///    stalling every 16.4 ms between TCP ACKs.
+    pub fn fixed_send_decision_on_channel(
+        dst: &[u8; 6],
+        anchor_channel: u8,
+        peers: &crate::peers::PeerTable,
+        sync: &SyncState,
+        synced_to_peer_master: bool,
+        now_us: u64,
+    ) -> DataSendDecision {
+        let Some(peer) = peers.get(dst) else {
+            return DataSendDecision::Drop;
+        };
+        let age = now_us.saturating_sub(peer.last_update_us);
+        if age <= FIXED_HEARD_WINDOW_US {
+            return DataSendDecision::Send;
+        }
+        if age <= FIXED_SCHEDULE_FRESH_US && anchor_channel != 0 {
+            if peer.sequence.iter().all(|s| s[0] == anchor_channel) {
+                return DataSendDecision::Send;
+            }
+            if synced_to_peer_master && can_send_in(sync, now_us, UNICAST_GUARD_TU) == 0 {
+                let slot = usize::from(sync.current_eaw(now_us) % CHANSEQ_LEN as u16);
+                if slot_channel(&peer.sequence, slot) == anchor_channel {
+                    return DataSendDecision::Send;
+                }
+            }
+        }
+        DataSendDecision::Hold
     }
 
     /// Maximum number of pending multicast frames buffered in the spread
@@ -2657,6 +2701,49 @@ pub mod schedule {
             assert_eq!(
                 fixed_send_decision(&[0x02, 0, 0, 0, 0, 1], &peers, heard),
                 DataSendDecision::Drop
+            );
+        }
+
+        #[test]
+        fn fixed_radio_schedule_aware_continues_in_synced_peer_slot() {
+            let peer = [0xca, 0xc0, 0x79, 0xe3, 0x29, 0x73];
+            let mut peers = peer_on_channel(peer, 149);
+            // Slot 0 = 149, slot 1 = 6, others = 0.
+            let mut seq = [[0u8, 0u8]; CHANSEQ_LEN];
+            seq[0] = [149, 0x80];
+            seq[1] = [6, 0x80];
+            peers.get_mut(&peer).unwrap().sequence = seq;
+            let sync = synced();
+            // 32 TU (~32.8 ms) into slot 0: past 16.4 ms heard window, inside
+            // slot 0's guard-free core on channel 149.
+            let mid_slot0 = 1_032_768;
+            // Synced to peer master -> Send!
+            assert_eq!(
+                fixed_send_decision_on_channel(&peer, 149, &peers, &sync, true, mid_slot0),
+                DataSendDecision::Send
+            );
+            // Not synced to peer master -> Hold (falls back to 16.4 ms gate).
+            assert_eq!(
+                fixed_send_decision_on_channel(&peer, 149, &peers, &sync, false, mid_slot0),
+                DataSendDecision::Hold
+            );
+            // Slot 1 (peer is on channel 6, not 149) -> Hold even when synced!
+            let mid_slot1 = 1_000_000 + 64 * TU_US + 32 * TU_US;
+            assert_eq!(
+                fixed_send_decision_on_channel(&peer, 149, &peers, &sync, true, mid_slot1),
+                DataSendDecision::Hold
+            );
+            // Stale peer (> FIXED_SCHEDULE_FRESH_US) -> Hold.
+            assert_eq!(
+                fixed_send_decision_on_channel(
+                    &peer,
+                    149,
+                    &peers,
+                    &sync,
+                    true,
+                    1_000_000 + FIXED_SCHEDULE_FRESH_US + 32 * TU_US
+                ),
+                DataSendDecision::Hold
             );
         }
 
@@ -6235,16 +6322,8 @@ pub mod runtime {
 
     pub fn open_links(config: &Config) -> Result<Links, Error> {
         let mon = config.monitor_iface.as_str();
-        let tap = os::tun::open_tap(&config.host_iface).map_err(|e| {
-            tracing::error!(
-                host_iface = %config.host_iface,
-                ?e,
-                "could not create TAP interface '{}' — filin needs root (or CAP_NET_ADMIN)",
-                config.host_iface
-            );
-            Error::Tap
-        })?;
-        tracing::debug!(host_iface = %config.host_iface, "opened TAP");
+        let frequency_mhz =
+            channel::channel_to_frequency_mhz(config.anchor_channel).ok_or(Error::Channel)?;
         let monitor_addr = os::netdev::get_hwaddr(mon).map_err(|e| {
             // The most common cause is a missing interface; turn that into an
             // actionable, adapter-aware message rather than a bare Netdev error.
@@ -6257,8 +6336,59 @@ pub mod runtime {
             }
         })?;
         tracing::debug!(monitor_iface = %mon, addr = ?monitor_addr, "read monitor hwaddr");
+        // -F (fixed_radio): verify BEFORE creating awdl0 that the monitor or a
+        // sibling interface on the same wiphy already holds the expected
+        // frequency. Never issue a redundant SET_WIPHY (20_NOHT) on the monitor,
+        // and refuse safely if the actual channel is unknown or mismatched.
+        if config.fixed_radio {
+            match crate::fixed_channel::configure_channel_with(
+                true,
+                u32::from(frequency_mhz),
+                || os::nl80211::query_wiphy_channel_state(mon).map_err(|_| ()),
+                |_| Ok::<(), os::nl80211::Error>(()),
+            ) {
+                Ok(crate::fixed_channel::ChannelSetupOutcome::Skipped(decision)) => {
+                    tracing::info!(
+                        monitor_iface = %mon,
+                        channel = config.anchor_channel,
+                        freq_mhz = frequency_mhz,
+                        ?decision,
+                        "fixed radio: verified expected channel on wiphy; skipping redundant set_channel"
+                    );
+                }
+                Ok(crate::fixed_channel::ChannelSetupOutcome::Tuned) => {}
+                Err(crate::fixed_channel::ChannelSetupError::FixedChannelRejected(reason)) => {
+                    tracing::error!(
+                        monitor_iface = %mon,
+                        channel = config.anchor_channel,
+                        freq_mhz = frequency_mhz,
+                        ?reason,
+                        "fixed radio: refusing to start without confirmed matching channel on wiphy"
+                    );
+                    return Err(Error::Channel);
+                }
+                Err(crate::fixed_channel::ChannelSetupError::SetChannelFailed(_)) => {
+                    return Err(Error::Channel);
+                }
+            }
+        }
+        let tap = os::tun::open_tap(&config.host_iface).map_err(|e| {
+            tracing::error!(
+                host_iface = %config.host_iface,
+                ?e,
+                "could not create TAP interface '{}' — filin needs root (or CAP_NET_ADMIN)",
+                config.host_iface
+            );
+            Error::Tap
+        })?;
+        tracing::debug!(host_iface = %config.host_iface, "opened TAP");
         os::netdev::set_hwaddr(&config.host_iface, monitor_addr).map_err(|_| Error::Netdev)?;
         os::netdev::set_mtu(&config.host_iface, 1450).map_err(|_| Error::Netdev)?;
+        // Avoid ~1.2s IPv6 DAD wait on the local AWDL TAP interface (best-effort).
+        let _ = std::fs::write(
+            format!("/proc/sys/net/ipv6/conf/{}/accept_dad", config.host_iface),
+            "0",
+        );
         os::netdev::set_up(&config.host_iface).map_err(|_| Error::Netdev)?;
         tracing::debug!(host_iface = %config.host_iface, "host iface configured (addr/mtu/up)");
         // Configure the MONITOR interface so filin auto-recovers a card that was
@@ -6301,20 +6431,7 @@ pub mod runtime {
         // alone recovers a DOWN-but-still-monitor card even with `-N`.
         os::netdev::set_up(mon).map_err(|_| Error::Netdev)?;
         tracing::debug!(monitor_iface = %mon, "monitor iface up");
-        let frequency_mhz =
-            channel::channel_to_frequency_mhz(config.anchor_channel).ok_or(Error::Channel)?;
-        // -F: the ad-hoc cell already holds the radio on this channel, and the
-        // driver may refuse to retune a monitor vif beside it (EBUSY).
-        if config.fixed_radio {
-            if let Err(e) = os::nl80211::set_channel(mon, u32::from(frequency_mhz)) {
-                tracing::info!(
-                    monitor_iface = %mon,
-                    channel = config.anchor_channel,
-                    ?e,
-                    "fixed radio: channel not set on the monitor, the ad-hoc cell holds it"
-                );
-            }
-        } else {
+        if !config.fixed_radio {
             os::nl80211::set_channel(mon, u32::from(frequency_mhz)).map_err(|e| {
                 tracing::error!(
                     monitor_iface = %mon,
@@ -6451,6 +6568,14 @@ pub mod runtime {
             println!("tx-retransmits: re-injecting each unicast data frame {tx_retransmits}x extra (with Retry bit)");
         }
         let mut bridge = TsftBridge::default();
+        // Keep a bounded list of recent strong peers (rssi_dbm, last_seen_us)
+        // for the 149 fixed radio, refreshed on both action and data frames.
+        let mut strong = std::collections::HashMap::<[u8; 6], (i8, u64)>::new();
+        let max_149_mcs: u8 = std::env::var("FILIN_149_MCS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map(|m| m.clamp(4, 7))
+            .unwrap_or(6);
         let mut awdl_state = crate::state::AwdlState::new(
             links.self_addr,
             hostname(),
@@ -6739,7 +6864,14 @@ pub mod runtime {
             if pending_tx.is_some() {
                 fds[1].events = 0;
             }
-            let poll_timeout_ms = announce.poll_timeout_ms(host_time_us());
+            let poll_timeout_ms = {
+                let t = announce.poll_timeout_ms(host_time_us());
+                if pending_tx.is_some() {
+                    t.min(2)
+                } else {
+                    t
+                }
+            };
             // SAFETY: fds points to two valid pollfd entries for the duration of the call.
             let rc =
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_timeout_ms) };
@@ -6783,6 +6915,9 @@ pub mod runtime {
                                             &frame.tlvs,
                                             rx_time_us,
                                         );
+                                        if fixed_radio && links.anchor_channel == 149 {
+                                            update_strong_peer(&mut strong, src, rssi_dbm, now_us);
+                                        }
                                         if fixed_radio && !was_known {
                                             wake_announce = true;
                                         }
@@ -6833,7 +6968,7 @@ pub mod runtime {
                                     } // end rssi_ok
                                 }
                                 Err(err) => match decapsulate_rx_data(&wlan_buf[..len]) {
-                                    Ok((source, frames)) => {
+                                    Ok((source, data_rssi_dbm, frames)) => {
                                         if awdl_state.peers.get(&source).is_none() {
                                             tracing::trace!(
                                                 ?source,
@@ -6844,6 +6979,14 @@ pub mod runtime {
                                             // mid-upload its action frames can be
                                             // seconds apart on our channel.
                                             awdl_state.peers.touch(source, now_us);
+                                            if fixed_radio && links.anchor_channel == 149 {
+                                                update_strong_peer(
+                                                    &mut strong,
+                                                    source,
+                                                    data_rssi_dbm,
+                                                    now_us,
+                                                );
+                                            }
                                             for frame in &frames {
                                                 // Modern iOS may source AWDL IPv6
                                                 // traffic from a privacy address
@@ -7069,8 +7212,21 @@ pub mod runtime {
                             } else {
                                 tx_retransmits
                             };
+                            let fast_mcs = if unicast
+                                && fixed_radio
+                                && len >= 512
+                                && tx_channel == 149
+                            {
+                                let now_tx = host_time_us();
+                                strong
+                                    .get(&dst)
+                                    .filter(|(_, ts)| now_tx.saturating_sub(*ts) < STRONG_PEER_TTL_US)
+                                    .and_then(|(rssi, _)| select_149_bulk_mcs(*rssi, max_149_mcs))
+                            } else {
+                                None
+                            };
                             let frame = PendingFrame {
-                                radiotap_frame: radiotap_prefixed_for_channel(
+                                radiotap_frame: radiotap_prefixed_for_channel_mcs(
                                     ieee80211::build_data_frame(
                                         dst,
                                         src,
@@ -7081,6 +7237,7 @@ pub mod runtime {
                                     want_ack,
                                     tx_channel,
                                     rate,
+                                    fast_mcs,
                                 ),
                                 dst,
                                 seq,
@@ -7204,7 +7361,16 @@ pub mod runtime {
         tx_retransmits: u32,
     ) -> TxOutcome {
         let decision = if awdl_state.fixed_radio {
-            crate::schedule::fixed_send_decision(&frame.dst, &awdl_state.peers, now_us)
+            let synced_to_peer_master = awdl_state.last_sync_error_tu.is_some()
+                && awdl_state.committed_master != awdl_state.self_addr;
+            crate::schedule::fixed_send_decision_on_channel(
+                &frame.dst,
+                awdl_state.anchor_channel as u8,
+                &awdl_state.peers,
+                &awdl_state.sync,
+                synced_to_peer_master,
+                now_us,
+            )
         } else {
             crate::schedule::data_send_decision(
                 &frame.dst,
@@ -7512,7 +7678,7 @@ pub mod runtime {
         } else {
             awdl_state.anchor_channel as u8
         };
-        radiotap_prefixed_for_channel(frame, false, tx_channel, radiotap::TX_RATE_LEGACY_12M)
+        radiotap_prefixed_for_channel(frame, false, tx_channel, radiotap::TX_RATE_LEGACY_12M, false)
     }
 
     fn build_announce_tlvs(
@@ -7559,13 +7725,75 @@ pub mod runtime {
         tlvs
     }
 
+    const STRONG_PEER_TTL_US: u64 = 5_000_000;
+
+    fn update_strong_peer(
+        strong: &mut std::collections::HashMap<[u8; 6], (i8, u64)>,
+        src: [u8; 6],
+        rssi_dbm: Option<i8>,
+        now_us: u64,
+    ) {
+        if strong.len() >= 32 {
+            strong.retain(|_, (_, ts)| now_us.saturating_sub(*ts) < STRONG_PEER_TTL_US);
+        }
+        if let Some(rssi) = rssi_dbm {
+            if (-62..0).contains(&rssi) {
+                if strong.contains_key(&src) || strong.len() < 32 {
+                    strong.insert(src, (rssi, now_us));
+                }
+            } else {
+                strong.remove(&src);
+            }
+        }
+    }
+
+    /// Close-range HT20 MCS selection for 5 GHz channel 149 bulk unicast:
+    /// - RSSI > -52 dBm (typical desk range): `max_mcs` (default 6, 58.5 Mbps)
+    /// - -62 < RSSI <= -52 dBm: MCS 4 (39 Mbps)
+    /// - Weak or invalid RSSI: `None` (keep conservative basic rate).
+    fn select_149_bulk_mcs(rssi_dbm: i8, max_mcs: u8) -> Option<u8> {
+        if !(-62..0).contains(&rssi_dbm) {
+            return None;
+        }
+        let cap = max_mcs.clamp(4, 7);
+        if rssi_dbm > -52 {
+            Some(cap)
+        } else {
+            Some(4)
+        }
+    }
+
     fn radiotap_prefixed_for_channel(
+        frame: Vec<u8>,
+        want_ack: bool,
+        channel: u8,
+        rate_2g_500kbps: u8,
+        fast_bulk: bool,
+    ) -> Vec<u8> {
+        radiotap_prefixed_for_channel_mcs(
+            frame,
+            want_ack,
+            channel,
+            rate_2g_500kbps,
+            fast_bulk.then_some(4),
+        )
+    }
+
+    fn radiotap_prefixed_for_channel_mcs(
         mut frame: Vec<u8>,
         want_ack: bool,
         channel: u8,
         rate_2g_500kbps: u8,
+        fast_mcs: Option<u8>,
     ) -> Vec<u8> {
-        let mut prefixed = if channel > 14 {
+        let mut prefixed = if let Some(mcs) = fast_mcs
+            .filter(|&m| m <= 7)
+            .filter(|_| !want_ack && channel == 149)
+        {
+            // HT20, long GI, MCS 4..7. Keep discovery and control rates unchanged.
+            // TX_FLAGS (NOACK), DATA_RETRIES (0), MCS (known, flags, index).
+            vec![0, 0, 14, 0, 0, 0x80, 0x0a, 0, 8, 0, 0, 7, 0, mcs]
+        } else if channel > 14 {
             radiotap::build_tx_header_no_rate(want_ack)
         } else {
             radiotap::build_tx_header_with_rate(want_ack, rate_2g_500kbps)
@@ -7719,12 +7947,14 @@ pub mod runtime {
         Awdl(awdl::ParseError),
     }
 
-    /// Returns the source MAC and one or more decapsulated Ethernet frames.
-    /// A-MSDU frames yield multiple Ethernet frames (owl awdl_rx_data_amsdu).
+    /// Returns the source MAC, radiotap RSSI (if present), and one or more
+    /// decapsulated Ethernet frames. A-MSDU frames yield multiple Ethernet
+    /// frames (owl awdl_rx_data_amsdu).
     fn decapsulate_rx_data(
         frame: &[u8],
-    ) -> Result<([u8; 6], Vec<awdl::EthernetFrame>), DataParseError> {
+    ) -> Result<([u8; 6], Option<i8>, Vec<awdl::EthernetFrame>), DataParseError> {
         let radiotap = radiotap::parse_header(frame).map_err(DataParseError::Radiotap)?;
+        let rssi_dbm = radiotap.antenna_signal_dbm;
         let ieee80211_payload =
             rx::ieee80211_payload_without_fcs(&radiotap).map_err(DataParseError::Fcs)?;
         let mac =
@@ -7742,7 +7972,7 @@ pub mod runtime {
                     .map_err(DataParseError::Awdl)?,
             ]
         };
-        Ok((mac.source, frames))
+        Ok((mac.source, rssi_dbm, frames))
     }
 
     fn ieee80211_payload_preview(frame: &[u8]) -> String {
@@ -7955,6 +8185,37 @@ pub mod runtime {
                 poll_error_action(POLL_ERROR_FATAL_THRESHOLD, POLL_ERROR_FATAL_THRESHOLD),
                 PollErrorAction::Fatal
             );
+        }
+
+        #[test]
+        fn fixed_149_bulk_ht_header() {
+            let data = vec![0x88;1024];
+            let wire = radiotap_prefixed_for_channel(data.clone(),false,149,24,true);
+            assert_eq!(wire[2],14);
+            assert_eq!(wire[13],4);
+            assert_eq!(&wire[14..], &data);
+            assert_eq!(radiotap_prefixed_for_channel(vec![],false,149,24,false).len(),11);
+            assert_eq!(radiotap_prefixed_for_channel(vec![],true,149,24,true).len(),11);
+            assert_eq!(radiotap_prefixed_for_channel(vec![],false,6,24,true).len(),13);
+
+            let mcs6 = radiotap_prefixed_for_channel_mcs(data.clone(), false, 149, 24, Some(6));
+            assert_eq!(mcs6[2], 14);
+            assert_eq!(mcs6[13], 6);
+            assert_eq!(select_149_bulk_mcs(-40, 6), Some(6));
+            assert_eq!(select_149_bulk_mcs(-55, 6), Some(4));
+            assert_eq!(select_149_bulk_mcs(-65, 6), None);
+            assert_eq!(select_149_bulk_mcs(0, 6), None);
+
+            let mut strong = std::collections::HashMap::new();
+            let mac = [2, 0, 0, 0, 0, 1];
+            update_strong_peer(&mut strong, mac, Some(-42), 1_000_000);
+            assert_eq!(strong.get(&mac), Some(&(-42, 1_000_000)));
+            // Data frame refresh updates timestamp and RSSI without expiring.
+            update_strong_peer(&mut strong, mac, Some(-45), 3_500_000);
+            assert_eq!(strong.get(&mac), Some(&(-45, 3_500_000)));
+            // Weak signal removes peer from fast-MCS map.
+            update_strong_peer(&mut strong, mac, Some(-70), 4_000_000);
+            assert!(strong.get(&mac).is_none());
         }
 
         #[test]
@@ -8985,9 +9246,37 @@ pub mod os {
             out
         }
 
+        const NL80211_CMD_GET_INTERFACE: u8 = 5;
         const NL80211_CMD_SET_INTERFACE: u8 = 6;
         const NL80211_ATTR_IFTYPE: u16 = 5;
         const NL80211_IFTYPE_MONITOR: u32 = 6;
+
+        /// Read-only nl80211 `GET_INTERFACE` dump to determine the channel of
+        /// `iface` and all sibling interfaces on the same wiphy.
+        pub fn query_wiphy_channel_state(
+            iface: &str,
+        ) -> Result<crate::fixed_channel::WiphyChannelState, Error> {
+            let cs = CString::new(iface).map_err(|_| Error::InvalidName)?;
+            // SAFETY: cs is a valid NUL-terminated C string.
+            let ifindex = unsafe { libc::if_nametoindex(cs.as_ptr()) };
+            if ifindex == 0 {
+                return Err(last_errno());
+            }
+            let socket = NetlinkSocket::open()?;
+            let family_id = socket.resolve_family("nl80211")?;
+            let payload = [NL80211_CMD_GET_INTERFACE, 1, 0, 0];
+            let replies = socket.request_dump(
+                family_id,
+                libc::NLM_F_REQUEST as u16 | libc::NLM_F_DUMP as u16,
+                &payload,
+            )?;
+            let parsed: Vec<_> = replies
+                .iter()
+                .filter_map(|msg| crate::fixed_channel::parse_nl80211_interface_info(msg))
+                .collect();
+            crate::fixed_channel::collect_wiphy_channel_state(ifindex, &parsed)
+                .ok_or(Error::Protocol)
+        }
 
         /// Set an interface to monitor mode (nl80211 SET_INTERFACE,
         /// iftype=MONITOR). The interface must be DOWN first (see
@@ -9163,6 +9452,102 @@ pub mod os {
                 }
                 buf.truncate(len as usize);
                 parse_ack_or_payload(&buf)
+            }
+
+            /// Send a `NLM_F_DUMP` request and collect all generic-netlink
+            /// payloads until `NLMSG_DONE` (or a single non-multi reply).
+            fn request_dump(
+                &self,
+                nlmsg_type: u16,
+                flags: u16,
+                payload: &[u8],
+            ) -> Result<Vec<Vec<u8>>, Error> {
+                let seq = self.seq.get();
+                self.seq.set(seq.wrapping_add(1));
+                let mut msg = Vec::with_capacity(16 + payload.len());
+                msg.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
+                msg.extend_from_slice(&nlmsg_type.to_ne_bytes());
+                msg.extend_from_slice(&flags.to_ne_bytes());
+                msg.extend_from_slice(&seq.to_ne_bytes());
+                msg.extend_from_slice(&0u32.to_ne_bytes());
+                msg.extend_from_slice(payload);
+
+                // SAFETY: msg is valid readable memory for msg.len() bytes.
+                let sent = unsafe {
+                    libc::send(
+                        self.fd.as_raw_fd(),
+                        msg.as_ptr().cast::<libc::c_void>(),
+                        msg.len(),
+                        0,
+                    )
+                };
+                if sent < 0 {
+                    return Err(last_errno());
+                }
+
+                let mut out = Vec::new();
+                let mut buf = vec![0u8; 65536];
+                for _ in 0..64 {
+                    // SAFETY: buf is valid writable memory for buf.len() bytes.
+                    let len = unsafe {
+                        libc::recv(
+                            self.fd.as_raw_fd(),
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                            0,
+                        )
+                    };
+                    if len < 0 {
+                        return Err(last_errno());
+                    }
+                    let total = len as usize;
+                    let mut offset = 0;
+                    let mut saw_multi = false;
+                    while offset + 16 <= total {
+                        let nl_len = u32::from_ne_bytes([
+                            buf[offset],
+                            buf[offset + 1],
+                            buf[offset + 2],
+                            buf[offset + 3],
+                        ]) as usize;
+                        let nl_kind = u16::from_ne_bytes([buf[offset + 4], buf[offset + 5]]);
+                        let nl_flags = u16::from_ne_bytes([buf[offset + 6], buf[offset + 7]]);
+                        if nl_len < 16 || offset + nl_len > total {
+                            return Err(Error::Protocol);
+                        }
+                        if nl_flags & (libc::NLM_F_MULTI as u16) != 0 {
+                            saw_multi = true;
+                        }
+                        if nl_kind == libc::NLMSG_DONE as u16 {
+                            return Ok(out);
+                        }
+                        if nl_kind == libc::NLMSG_ERROR as u16 {
+                            if nl_len < 20 {
+                                return Err(Error::Protocol);
+                            }
+                            let code = i32::from_ne_bytes([
+                                buf[offset + 16],
+                                buf[offset + 17],
+                                buf[offset + 18],
+                                buf[offset + 19],
+                            ]);
+                            if code != 0 {
+                                return Err(Error::Io(-code));
+                            }
+                        } else {
+                            out.push(buf[offset + 16..offset + nl_len].to_vec());
+                        }
+                        let step = align4(nl_len);
+                        if step == 0 {
+                            return Err(Error::Protocol);
+                        }
+                        offset = offset.saturating_add(step);
+                    }
+                    if !saw_multi {
+                        return Ok(out);
+                    }
+                }
+                Err(Error::Protocol)
             }
         }
 
