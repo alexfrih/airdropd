@@ -478,6 +478,9 @@ pub mod ieee80211 {
 }
 
 pub mod awdl {
+    /// Fixed BSSID used by all AWDL management and data frames.
+    pub const BSSID: [u8; 6] = [0x00, 0x25, 0x00, 0xff, 0x94, 0x73];
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ActionSubtype {
         Psf,
@@ -706,7 +709,10 @@ pub mod awdl {
         if body.len() < 16 {
             return Err(ParseError::TooShort);
         }
-        if body[0..3] != [0xaa, 0xaa, 0x03] || body[6..8] != [0x08, 0x00] {
+        if body[0..3] != [0xaa, 0xaa, 0x03]
+            || body[3..6] != [0x00, 0x17, 0xf2]
+            || body[6..8] != [0x08, 0x00]
+        {
             return Err(ParseError::UnexpectedValue);
         }
 
@@ -1075,6 +1081,24 @@ pub mod awdl {
                     0x33, 0x33, 0x00, 0x00, 0x00, 0x01, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x86,
                     0xdd, 0x60, 0x00, 0x00, 0x00,
                 ]
+            );
+        }
+
+        #[test]
+        fn rejects_non_apple_oui_llc_snap_data_body() {
+            // Standard 802.11 IPv4 LLC/SNAP header uses OUI 00:00:00 + 0x0800
+            // and must not be mistaken for an AWDL data frame.
+            let body = [
+                0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x45, 0x00, 0x00, 0x14, 0x00, 0x00,
+                0x40, 0x00, 0x40, 0x11, 0x00, 0x00,
+            ];
+            assert_eq!(
+                decapsulate_data_frame(
+                    &body,
+                    [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+                    [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+                ),
+                Err(ParseError::UnexpectedValue)
             );
         }
 
@@ -5038,6 +5062,45 @@ pub mod state {
             });
         }
 
+        /// `-F` mode: auto-learn a peer from a unicast AWDL data frame
+        /// addressed to `self_addr` when the peer is not yet in `peers`.
+        ///
+        /// Drivers or firmware paths whose monitor/AUX RX filter drops
+        /// broadcast 802.11 Action frames (PSF/MIF) can still deliver unicast
+        /// AWDL data frames (such as QU mDNS responses or TCP SYN) from peers
+        /// that heard our announcements. Registering the peer here prevents
+        /// dropping its initial frames and lets `-F` reply immediately on the
+        /// fixed anchor channel.
+        ///
+        /// The synthetic entry stays `is_valid = false` until a real MIF
+        /// arrives so it never perturbs AWDL master election. Returns `true`
+        /// iff a new peer entry was inserted.
+        pub fn learn_fixed_unicast_peer(
+            &mut self,
+            source: [u8; 6],
+            destination: [u8; 6],
+            bssid: [u8; 6],
+            now_us: u64,
+        ) -> bool {
+            if !self.fixed_radio
+                || bssid != crate::awdl::BSSID
+                || destination != self.self_addr
+                || source == self.self_addr
+                || (source[0] & 0x01) != 0
+                || self.anchor_channel == 0
+                || self.anchor_channel > u16::from(u8::MAX)
+                || self.peers.get(&source).is_some()
+            {
+                return false;
+            }
+            self.peers.touch(source, now_us);
+            if let Some(peer) = self.peers.get_mut(&source) {
+                let anchor = self.anchor_channel as u8;
+                peer.sequence = [[anchor, chan_opclass(self.anchor_channel)]; CHANSEQ_LEN];
+            }
+            true
+        }
+
         /// owl `awdl_switch_channel` decision (owl/daemon/core.c:279-308):
         /// returns `Some(channel)` if the monitor must be retuned, `None` if
         /// no switch is needed (same channel, or null slot).
@@ -6096,6 +6159,100 @@ pub mod state {
             frame[14] = 0x40;
             assert_eq!(ethernet_ipv6_link_local_source(&frame), None);
         }
+
+        #[test]
+        fn learn_fixed_unicast_peer_registers_unknown_peer_and_enables_fixed_tx() {
+            let self_addr = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+            let peer_addr = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+            let mut state = AwdlState::new(self_addr, "filin".into(), 149, 1_000);
+            state.enable_fixed_radio();
+
+            assert!(state.learn_fixed_unicast_peer(
+                peer_addr,
+                self_addr,
+                crate::awdl::BSSID,
+                2_000,
+            ));
+
+            let peer = state.peers.get(&peer_addr).expect("peer auto-learned");
+            assert_eq!(peer.last_update_us, 2_000);
+            assert_eq!(peer.sequence, [[149, 0x80]; CHANSEQ_LEN]);
+            // Must stay election-ineligible until a real MIF arrives.
+            assert!(!peer.is_valid);
+            assert_eq!(
+                crate::schedule::fixed_send_decision(&peer_addr, &state.peers, 2_500),
+                crate::schedule::DataSendDecision::Send
+            );
+            // Calling again for the now-known peer is a no-op and returns false.
+            assert!(!state.learn_fixed_unicast_peer(
+                peer_addr,
+                self_addr,
+                crate::awdl::BSSID,
+                3_000,
+            ));
+        }
+
+        #[test]
+        fn learn_fixed_unicast_peer_filters_invalid_and_non_fixed_cases() {
+            let self_addr = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+            let peer_addr = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+            let mut state = AwdlState::new(self_addr, "filin".into(), 149, 1_000);
+
+            // Disabled when not in -F mode.
+            assert!(!state.learn_fixed_unicast_peer(
+                peer_addr,
+                self_addr,
+                crate::awdl::BSSID,
+                2_000,
+            ));
+            assert!(state.peers.is_empty());
+
+            state.enable_fixed_radio();
+
+            // Ignore multicast destination (e.g. mDNS multicast data frame).
+            assert!(!state.learn_fixed_unicast_peer(
+                peer_addr,
+                [0x33, 0x33, 0x00, 0x00, 0x00, 0xfb],
+                crate::awdl::BSSID,
+                2_000,
+            ));
+            // Ignore non-AWDL BSSID.
+            assert!(!state.learn_fixed_unicast_peer(
+                peer_addr,
+                self_addr,
+                [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+                2_000,
+            ));
+            // Ignore self-reflected frames.
+            assert!(!state.learn_fixed_unicast_peer(
+                self_addr,
+                self_addr,
+                crate::awdl::BSSID,
+                2_000,
+            ));
+            // Ignore multicast source MAC.
+            assert!(!state.learn_fixed_unicast_peer(
+                [0x03, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+                self_addr,
+                crate::awdl::BSSID,
+                2_000,
+            ));
+            assert!(state.peers.is_empty());
+
+            // Existing peer's learned sequence must not be overwritten.
+            state.peers.touch(peer_addr, 1_500);
+            state.peers.get_mut(&peer_addr).unwrap().sequence = [[44, 0x80]; CHANSEQ_LEN];
+            assert!(!state.learn_fixed_unicast_peer(
+                peer_addr,
+                self_addr,
+                crate::awdl::BSSID,
+                2_000,
+            ));
+            assert_eq!(
+                state.peers.get(&peer_addr).unwrap().sequence,
+                [[44, 0x80]; CHANSEQ_LEN]
+            );
+        }
     }
 }
 
@@ -6968,13 +7125,36 @@ pub mod runtime {
                                     } // end rssi_ok
                                 }
                                 Err(err) => match decapsulate_rx_data(&wlan_buf[..len]) {
-                                    Ok((source, data_rssi_dbm, frames)) => {
-                                        if awdl_state.peers.get(&source).is_none() {
+                                    Ok(rx_data) => {
+                                        let source = rx_data.source;
+                                        let data_rssi_dbm = rx_data.rssi_dbm;
+                                        let was_known = awdl_state.peers.get(&source).is_some();
+                                        let learned = !was_known
+                                            && !rx_data.frames.is_empty()
+                                            && awdl_state.learn_fixed_unicast_peer(
+                                                source,
+                                                rx_data.destination,
+                                                rx_data.bssid,
+                                                now_us,
+                                            );
+                                        if !was_known && !learned {
                                             tracing::trace!(
                                                 ?source,
                                                 "drop data frame from non-peer"
                                             );
                                         } else {
+                                            if learned {
+                                                tracing::info!(
+                                                    ?source,
+                                                    channel = awdl_state.anchor_channel,
+                                                    "fixed radio: auto-learned peer from unicast AWDL data frame"
+                                                );
+                                                apply_neighbor_change(
+                                                    &host_iface,
+                                                    neighbor_table.note_peer_seen(&source),
+                                                );
+                                                wake_announce = true;
+                                            }
                                             // Data proves the peer is still here:
                                             // mid-upload its action frames can be
                                             // seconds apart on our channel.
@@ -6987,7 +7167,7 @@ pub mod runtime {
                                                     now_us,
                                                 );
                                             }
-                                            for frame in &frames {
+                                            for frame in &rx_data.frames {
                                                 // Modern iOS may source AWDL IPv6
                                                 // traffic from a privacy address
                                                 // unrelated to its radio MAC.
@@ -7043,7 +7223,7 @@ pub mod runtime {
                                                 now_us,
                                             );
                                             tracing::trace!(
-                                                count = frames.len(),
+                                                count = rx_data.frames.len(),
                                                 channel = awdl_state.current_channel,
                                                 "wrote ethernet frame(s) to tap"
                                             );
@@ -7562,7 +7742,7 @@ pub mod runtime {
     /// a runaway bridge shows up as 0%.
     const AW_ALIGN_TOLERANCE_TU: i64 = 8;
     const AWDL_BROADCAST: [u8; 6] = [0xff; 6];
-    const AWDL_BSSID: [u8; 6] = [0x00, 0x25, 0x00, 0xff, 0x94, 0x73];
+    const AWDL_BSSID: [u8; 6] = crate::awdl::BSSID;
 
     #[derive(Debug, PartialEq, Eq)]
     struct AnnounceScheduler {
@@ -7947,18 +8127,28 @@ pub mod runtime {
         Awdl(awdl::ParseError),
     }
 
-    /// Returns the source MAC, radiotap RSSI (if present), and one or more
+    struct RxData {
+        source: [u8; 6],
+        destination: [u8; 6],
+        bssid: [u8; 6],
+        rssi_dbm: Option<i8>,
+        frames: Vec<awdl::EthernetFrame>,
+    }
+
+    /// Returns the 802.11 addresses, radiotap RSSI (if present), and one or more
     /// decapsulated Ethernet frames. A-MSDU frames yield multiple Ethernet
     /// frames (owl awdl_rx_data_amsdu).
-    fn decapsulate_rx_data(
-        frame: &[u8],
-    ) -> Result<([u8; 6], Option<i8>, Vec<awdl::EthernetFrame>), DataParseError> {
+    fn decapsulate_rx_data(frame: &[u8]) -> Result<RxData, DataParseError> {
         let radiotap = radiotap::parse_header(frame).map_err(DataParseError::Radiotap)?;
         let rssi_dbm = radiotap.antenna_signal_dbm;
         let ieee80211_payload =
             rx::ieee80211_payload_without_fcs(&radiotap).map_err(DataParseError::Fcs)?;
         let mac =
             ieee80211::parse_mac_header(ieee80211_payload).map_err(DataParseError::Ieee80211)?;
+        // IEEE 802.11 Frame Control type bits [3:2] == 2 (Data).
+        if (mac.frame_control & 0x000c) != 0x0008 {
+            return Err(DataParseError::Awdl(awdl::ParseError::UnexpectedValue));
+        }
         // owl checks A-MSDU present bit in the QoS control field (rx.c:540).
         let is_amsdu = mac
             .qos_control
@@ -7972,7 +8162,13 @@ pub mod runtime {
                     .map_err(DataParseError::Awdl)?,
             ]
         };
-        Ok((mac.source, rssi_dbm, frames))
+        Ok(RxData {
+            source: mac.source,
+            destination: mac.destination,
+            bssid: mac.bssid,
+            rssi_dbm,
+            frames,
+        })
     }
 
     fn ieee80211_payload_preview(frame: &[u8]) -> String {
@@ -8534,6 +8730,52 @@ pub mod runtime {
             // Too short
             assert_eq!(classify_mdns(&[0u8; 5], self_mac), None);
             assert_eq!(classify_mdns(&[0u8; 30], self_mac), None);
+        }
+
+        #[test]
+        fn decapsulate_rx_data_extracts_addresses_and_rejects_non_data_frames() {
+            let self_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+            let peer_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+            let eth = [
+                self_mac[0],
+                self_mac[1],
+                self_mac[2],
+                self_mac[3],
+                self_mac[4],
+                self_mac[5],
+                peer_mac[0],
+                peer_mac[1],
+                peer_mac[2],
+                peer_mac[3],
+                peer_mac[4],
+                peer_mac[5],
+                0x86,
+                0xdd,
+                0x60,
+                0x00,
+                0x00,
+                0x00,
+            ];
+            let body = awdl::encapsulate_ethernet_payload(&eth, 1).expect("encapsulate");
+            let mpdu = ieee80211::build_data_frame(self_mac, peer_mac, AWDL_BSSID, 0x0010, &body);
+            let mut rt = vec![0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+            rt.extend_from_slice(&mpdu);
+
+            let rx = decapsulate_rx_data(&rt).expect("valid unicast AWDL data");
+            assert_eq!(rx.source, peer_mac);
+            assert_eq!(rx.destination, self_mac);
+            assert_eq!(rx.bssid, AWDL_BSSID);
+            assert_eq!(rx.frames.len(), 1);
+
+            let mgmt = ieee80211::build_management_action_frame(
+                self_mac, peer_mac, AWDL_BSSID, 0x0010, &body,
+            );
+            let mut rt_mgmt = vec![0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+            rt_mgmt.extend_from_slice(&mgmt);
+            assert_eq!(
+                decapsulate_rx_data(&rt_mgmt).err(),
+                Some(DataParseError::Awdl(awdl::ParseError::UnexpectedValue))
+            );
         }
     }
 }
