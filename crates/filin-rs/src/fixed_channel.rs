@@ -21,6 +21,7 @@ pub struct InterfaceChannel {
     pub ifindex: u32,
     pub wiphy: u32,
     pub freq_mhz: Option<u32>,
+    pub mlo_freqs_mhz: Vec<u32>,
 }
 
 /// Channel state of the monitor interface and all sibling interfaces sharing
@@ -31,29 +32,37 @@ pub struct WiphyChannelState {
     pub sibling_freqs_mhz: Vec<u32>,
 }
 
-/// Decision made for `fixed_radio` channel verification before bringing up
-/// `awdl0`.
+/// Decision made for `fixed_radio` when channel tuning can be skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedChannelDecision {
     /// The monitor interface itself already reports the expected frequency.
     SkipMonitorAlreadyOnChannel,
-    /// The monitor interface is untuned (`None`), and a sibling interface on
-    /// the same wiphy explicitly holds the expected frequency.
+    /// A sibling interface on the same wiphy holds the expected frequency
+    /// (takes precedence over a stale/default monitor chandef).
     SkipHeldBySibling,
+}
+
+/// Action returned by [`decide_fixed_radio_channel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedChannelAction {
+    /// Leave the radio untouched; the monitor or a sibling holds the channel.
+    Skip(FixedChannelDecision),
+    /// No sibling interface on the wiphy currently holds a channel, so tuning
+    /// the standalone monitor interface once will not disturb another vif.
+    TuneMonitor,
 }
 
 /// Safe refusal reason in `fixed_radio` mode (never issues `set_channel`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixedChannelRejection {
-    /// Monitor interface explicitly reports a different frequency.
-    MonitorWrongChannel { actual: u32, expected: u32 },
-    /// Neither the monitor nor any sibling interface on the same wiphy holds
-    /// the expected frequency (includes unknown / empty state).
-    NoInterfaceOnExpectedChannel {
+    /// At least one sibling interface on the same wiphy holds a different
+    /// frequency, and neither the monitor nor any sibling holds `expected`.
+    SiblingWrongChannel {
         expected: u32,
         sibling_freqs: Vec<u32>,
     },
-    /// The wiphy/interface state could not be queried (channel is unknown).
+    /// The wiphy/interface state could not be queried (an active sibling may
+    /// exist, so we must not issue `set_channel`).
     QueryFailed,
 }
 
@@ -73,33 +82,35 @@ pub enum ChannelSetupError<E> {
 
 /// Pure policy for `-F` (`fixed_radio`):
 /// - Skip tuning if the monitor itself already reports `expected_freq_mhz`.
-/// - Skip tuning if the monitor reports no frequency (`None`) AND at least one
-///   sibling interface on the same wiphy explicitly holds `expected_freq_mhz`.
-/// - Reject safely (do NOT tune and do NOT continue) if the monitor is on a
-///   different frequency, no interface on the wiphy holds `expected_freq_mhz`,
-///   or the channel query failed (unknown channel).
+/// - Skip tuning if any sibling interface on the same wiphy holds
+///   `expected_freq_mhz` (even when the monitor carries a stale default
+///   chandef from before the sibling joined).
+/// - Tune the standalone monitor once if no sibling interface on the wiphy
+///   holds any channel.
+/// - Refuse safely (do NOT tune and do NOT continue) if an active sibling holds
+///   a different frequency or if the channel query failed.
 pub fn decide_fixed_radio_channel(
     expected_freq_mhz: u32,
     state: Result<WiphyChannelState, ()>,
-) -> Result<FixedChannelDecision, FixedChannelRejection> {
+) -> Result<FixedChannelAction, FixedChannelRejection> {
     let state = state.map_err(|()| FixedChannelRejection::QueryFailed)?;
-    if let Some(actual) = state.monitor_freq_mhz {
-        if actual == expected_freq_mhz {
-            return Ok(FixedChannelDecision::SkipMonitorAlreadyOnChannel);
-        }
-        return Err(FixedChannelRejection::MonitorWrongChannel {
-            actual,
-            expected: expected_freq_mhz,
-        });
+    if state.monitor_freq_mhz == Some(expected_freq_mhz) {
+        return Ok(FixedChannelAction::Skip(
+            FixedChannelDecision::SkipMonitorAlreadyOnChannel,
+        ));
     }
     if state.sibling_freqs_mhz.contains(&expected_freq_mhz) {
-        Ok(FixedChannelDecision::SkipHeldBySibling)
-    } else {
-        Err(FixedChannelRejection::NoInterfaceOnExpectedChannel {
-            expected: expected_freq_mhz,
-            sibling_freqs: state.sibling_freqs_mhz,
-        })
+        return Ok(FixedChannelAction::Skip(
+            FixedChannelDecision::SkipHeldBySibling,
+        ));
     }
+    if state.sibling_freqs_mhz.is_empty() {
+        return Ok(FixedChannelAction::TuneMonitor);
+    }
+    Err(FixedChannelRejection::SiblingWrongChannel {
+        expected: expected_freq_mhz,
+        sibling_freqs: state.sibling_freqs_mhz,
+    })
 }
 
 /// Executes channel configuration using injected query and tune closures so
@@ -115,9 +126,15 @@ where
     S: FnOnce(u32) -> Result<(), E>,
 {
     if fixed_radio {
-        let decision = decide_fixed_radio_channel(expected_freq_mhz, query())
-            .map_err(ChannelSetupError::FixedChannelRejected)?;
-        Ok(ChannelSetupOutcome::Skipped(decision))
+        match decide_fixed_radio_channel(expected_freq_mhz, query())
+            .map_err(ChannelSetupError::FixedChannelRejected)?
+        {
+            FixedChannelAction::Skip(decision) => Ok(ChannelSetupOutcome::Skipped(decision)),
+            FixedChannelAction::TuneMonitor => {
+                set_channel(expected_freq_mhz).map_err(ChannelSetupError::SetChannelFailed)?;
+                Ok(ChannelSetupOutcome::Tuned)
+            }
+        }
     } else {
         set_channel(expected_freq_mhz).map_err(ChannelSetupError::SetChannelFailed)?;
         Ok(ChannelSetupOutcome::Tuned)
@@ -133,7 +150,7 @@ pub fn parse_nl80211_interface_info(genl_payload: &[u8]) -> Option<InterfaceChan
     let mut wiphy = None;
     let mut ifindex = None;
     let mut freq = None;
-    let mut mlo_freq = None;
+    let mut mlo_freqs_mhz = Vec::new();
 
     for (kind, value) in iter_nlattrs(&genl_payload[4..]) {
         match kind {
@@ -143,8 +160,12 @@ pub fn parse_nl80211_interface_info(genl_payload: &[u8]) -> Option<InterfaceChan
             NL80211_ATTR_MLO_LINKS => {
                 for (_, link) in iter_nlattrs(value) {
                     for (lk_kind, lk_val) in iter_nlattrs(link) {
-                        if lk_kind == NL80211_ATTR_WIPHY_FREQ && mlo_freq.is_none() {
-                            mlo_freq = as_u32(lk_val);
+                        if lk_kind == NL80211_ATTR_WIPHY_FREQ {
+                            if let Some(f) = as_u32(lk_val) {
+                                if !mlo_freqs_mhz.contains(&f) {
+                                    mlo_freqs_mhz.push(f);
+                                }
+                            }
                         }
                     }
                 }
@@ -156,7 +177,8 @@ pub fn parse_nl80211_interface_info(genl_payload: &[u8]) -> Option<InterfaceChan
     Some(InterfaceChannel {
         ifindex: ifindex?,
         wiphy: wiphy?,
-        freq_mhz: freq.or(mlo_freq),
+        freq_mhz: freq,
+        mlo_freqs_mhz,
     })
 }
 
@@ -171,15 +193,22 @@ pub fn collect_wiphy_channel_state(
     let mut sibling_freqs_mhz = Vec::new();
     for iface in interfaces {
         if iface.wiphy == monitor.wiphy && iface.ifindex != monitor_ifindex {
-            if let Some(f) = iface.freq_mhz {
+            for f in iface
+                .freq_mhz
+                .into_iter()
+                .chain(iface.mlo_freqs_mhz.iter().copied())
+            {
                 if !sibling_freqs_mhz.contains(&f) {
                     sibling_freqs_mhz.push(f);
                 }
             }
         }
     }
+    let monitor_freq_mhz = monitor
+        .freq_mhz
+        .or_else(|| (monitor.mlo_freqs_mhz.len() == 1).then(|| monitor.mlo_freqs_mhz[0]));
     Some(WiphyChannelState {
-        monitor_freq_mhz: monitor.freq_mhz,
+        monitor_freq_mhz,
         sibling_freqs_mhz,
     })
 }
@@ -221,7 +250,7 @@ mod tests {
         buf.extend_from_slice(&len.to_ne_bytes());
         buf.extend_from_slice(&kind.to_ne_bytes());
         buf.extend_from_slice(value);
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -230,7 +259,7 @@ mod tests {
         wiphy: u32,
         ifindex: u32,
         freq_mhz: Option<u32>,
-        mlo_freq_mhz: Option<u32>,
+        mlo_freqs_mhz: &[u32],
     ) -> Vec<u8> {
         let mut payload = vec![5, 1, 0, 0]; // NL80211_CMD_GET_INTERFACE, ver 1
         push_nlattr(&mut payload, NL80211_ATTR_WIPHY, &wiphy.to_ne_bytes());
@@ -238,11 +267,13 @@ mod tests {
         if let Some(f) = freq_mhz {
             push_nlattr(&mut payload, NL80211_ATTR_WIPHY_FREQ, &f.to_ne_bytes());
         }
-        if let Some(mf) = mlo_freq_mhz {
-            let mut inner_link = Vec::new();
-            push_nlattr(&mut inner_link, NL80211_ATTR_WIPHY_FREQ, &mf.to_ne_bytes());
+        if !mlo_freqs_mhz.is_empty() {
             let mut links = Vec::new();
-            push_nlattr(&mut links, 1 | 0x8000, &inner_link);
+            for (idx, &mf) in mlo_freqs_mhz.iter().enumerate() {
+                let mut inner_link = Vec::new();
+                push_nlattr(&mut inner_link, NL80211_ATTR_WIPHY_FREQ, &mf.to_ne_bytes());
+                push_nlattr(&mut links, ((idx as u16) + 1) | 0x8000, &inner_link);
+            }
             push_nlattr(&mut payload, NL80211_ATTR_MLO_LINKS | 0x8000, &links);
         }
         payload
@@ -301,8 +332,8 @@ mod tests {
     }
 
     #[test]
-    fn fixed_radio_refuses_safely_when_channel_unknown_without_tuning() {
-        let tune_calls = Cell::new(0u32);
+    fn fixed_radio_tunes_standalone_monitor_when_no_sibling_holds_channel() {
+        let tuned_to = Cell::new(0u32);
         let outcome = configure_channel_with(
             true,
             5745,
@@ -312,21 +343,46 @@ mod tests {
                     sibling_freqs_mhz: vec![],
                 })
             },
-            |_| {
-                tune_calls.set(tune_calls.get() + 1);
+            |freq| {
+                tuned_to.set(freq);
                 Ok::<(), &'static str>(())
             },
         );
-        assert_eq!(
-            outcome,
-            Err(ChannelSetupError::FixedChannelRejected(
-                FixedChannelRejection::NoInterfaceOnExpectedChannel {
-                    expected: 5745,
-                    sibling_freqs: vec![],
-                }
-            ))
+        assert_eq!(outcome, Ok(ChannelSetupOutcome::Tuned));
+        assert_eq!(tuned_to.get(), 5745);
+
+        // Stale default monitor chandef with no sibling also tunes once.
+        tuned_to.set(0);
+        let stale = configure_channel_with(
+            true,
+            5745,
+            || {
+                Ok(WiphyChannelState {
+                    monitor_freq_mhz: Some(2412),
+                    sibling_freqs_mhz: vec![],
+                })
+            },
+            |freq| {
+                tuned_to.set(freq);
+                Ok::<(), &'static str>(())
+            },
         );
-        assert_eq!(tune_calls.get(), 0);
+        assert_eq!(stale, Ok(ChannelSetupOutcome::Tuned));
+        assert_eq!(tuned_to.get(), 5745);
+
+        // Tune failure propagates instead of silently running on the wrong channel.
+        let failed = configure_channel_with(
+            true,
+            5745,
+            || {
+                Ok(WiphyChannelState {
+                    monitor_freq_mhz: None,
+                    sibling_freqs_mhz: vec![],
+                })
+            },
+            |_| Err("EBUSY"),
+        );
+        assert_eq!(failed, Err(ChannelSetupError::SetChannelFailed("EBUSY")));
     }
 
     #[test]
@@ -349,7 +405,7 @@ mod tests {
         assert_eq!(
             outcome,
             Err(ChannelSetupError::FixedChannelRejected(
-                FixedChannelRejection::NoInterfaceOnExpectedChannel {
+                FixedChannelRejection::SiblingWrongChannel {
                     expected: 5745,
                     sibling_freqs: vec![2437, 5220],
                 }
@@ -359,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_radio_refuses_safely_when_monitor_reports_wrong_channel() {
+    fn fixed_radio_prefers_matching_sibling_over_stale_monitor_chandef() {
         let tune_calls = Cell::new(0u32);
         let outcome = configure_channel_with(
             true,
@@ -377,11 +433,8 @@ mod tests {
         );
         assert_eq!(
             outcome,
-            Err(ChannelSetupError::FixedChannelRejected(
-                FixedChannelRejection::MonitorWrongChannel {
-                    actual: 2437,
-                    expected: 5745,
-                }
+            Ok(ChannelSetupOutcome::Skipped(
+                FixedChannelDecision::SkipHeldBySibling
             ))
         );
         assert_eq!(tune_calls.get(), 0);
@@ -426,15 +479,15 @@ mod tests {
 
     #[test]
     fn parses_nl80211_interfaces_and_filters_by_same_wiphy() {
-        let mon = parse_nl80211_interface_info(&build_get_interface_msg(0, 7, None, None))
+        let mon = parse_nl80211_interface_info(&build_get_interface_msg(0, 7, None, &[]))
             .expect("monitor");
-        let wlan0 = parse_nl80211_interface_info(&build_get_interface_msg(0, 2, Some(2437), None))
+        let wlan0 = parse_nl80211_interface_info(&build_get_interface_msg(0, 2, Some(2437), &[]))
             .expect("wlan0");
         let other_card =
-            parse_nl80211_interface_info(&build_get_interface_msg(1, 9, Some(5745), None))
+            parse_nl80211_interface_info(&build_get_interface_msg(1, 9, Some(5745), &[]))
                 .expect("other wiphy");
         let mlo_sta =
-            parse_nl80211_interface_info(&build_get_interface_msg(0, 3, None, Some(5745)))
+            parse_nl80211_interface_info(&build_get_interface_msg(0, 3, None, &[2437, 5745]))
                 .expect("mlo");
 
         // Another wiphy holding 5745 must NOT satisfy wiphy 0.
@@ -444,12 +497,14 @@ mod tests {
         assert_eq!(without_mlo.sibling_freqs_mhz, vec![2437]);
         assert!(decide_fixed_radio_channel(5745, Ok(without_mlo)).is_err());
 
-        // Same wiphy MLO sibling holding 5745 DOES satisfy wiphy 0.
+        // Same wiphy MLO sibling holding 5745 on a secondary link DOES satisfy wiphy 0.
         let with_mlo = collect_wiphy_channel_state(7, &[mon, wlan0, mlo_sta]).expect("state");
         assert_eq!(with_mlo.sibling_freqs_mhz, vec![2437, 5745]);
         assert_eq!(
             decide_fixed_radio_channel(5745, Ok(with_mlo)),
-            Ok(FixedChannelDecision::SkipHeldBySibling)
+            Ok(FixedChannelAction::Skip(
+                FixedChannelDecision::SkipHeldBySibling
+            ))
         );
     }
 }
