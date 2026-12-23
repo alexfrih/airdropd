@@ -44,7 +44,10 @@ SenderRecordData:    <plist with the sender's Apple ID cert; contains ocsp/crl
 ```
 A **link** is just a `.webloc` FILE (`com.apple.web-internet-location`); the URL is
 inside the webloc, delivered in the Upload (or, for some sends, the webloc is the
-payload). Don't look for a "URL" key — parse the webloc.
+payload).
+The receiver's mDNS `flags` choose the layout: with `SUPPORTS_URL` (0x01) the URL is
+expected in the Ask's `Items` and no Upload follows. Without it, a current iPhone sent the
+`.webloc` descriptor with empty `Items`, then never sent the Upload (seen 2026-12-23).
 Respond 200 with `{ ReceiverModelName, ReceiverComputerName }` to auto-accept.
 
 ### /Upload

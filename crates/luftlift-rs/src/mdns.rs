@@ -25,6 +25,11 @@ use tracing::{debug, info, warn};
 /// which omitted DISCOVER_MAYBE; see LUFTLIFT_MDNS_AWDL_FIX.md.)
 pub const DEFAULT_FLAGS: u32 = 0x88;
 
+/// `SUPPORTS_URL`: we read web links inline from `/Ask` `Items`. Always
+/// advertised because it describes this code, not a user setting. Without it
+/// iOS offers the link as a `.webloc` file and then never sends its `/Upload`.
+pub const FLAG_SUPPORTS_URL: u32 = 0x01;
+
 /// Interval between proactive mDNS re-announcements while `receive` runs.
 ///
 /// mdns-sd 0.11's record TTLs are: A/SRV = **120s**, PTR/TXT = 4500s (the
@@ -73,7 +78,7 @@ pub struct MdnsConfig {
 pub fn build_airdrop_service_info(cfg: &MdnsConfig, addr: IpAddr) -> Result<ServiceInfo> {
     let hostname = format!("{}.local.", cfg.computer_name);
     let mut props = HashMap::new();
-    props.insert("flags".to_string(), cfg.flags.to_string());
+    props.insert("flags".to_string(), (cfg.flags | FLAG_SUPPORTS_URL).to_string());
 
     let info = ServiceInfo::new(
         "_airdrop._tcp.local.",
@@ -263,9 +268,21 @@ mod tests {
         assert_eq!(info.get_port(), 8771);
         assert!(info.get_fullname().contains("_airdrop._tcp"));
         // flags TXT property must be present and carry the opendrop default
-        // 0x88, advertised as its decimal string "136".
+        // 0x88 plus SUPPORTS_URL, as the decimal string "137".
         let props = info.get_properties();
-        assert_eq!(props.get("flags").map(|v| v.val_str()), Some("136"));
+        assert_eq!(props.get("flags").map(|v| v.val_str()), Some("137"));
+    }
+
+    #[test]
+    fn link_support_is_advertised_whatever_the_configured_flags() {
+        for (flags, want) in [(6, "7"), (7, "7"), (0x88, "137")] {
+            let info = build_airdrop_service_info(
+                &MdnsConfig { flags, ..cfg() },
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(info.get_properties().get("flags").map(|v| v.val_str()), Some(want));
+        }
     }
 
     #[test]
