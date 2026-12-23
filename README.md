@@ -202,3 +202,10 @@ and the AWDL/AirDrop reverse-engineering work of the **SEEMOO Lab**
 
 Licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`) —
 see [`LICENSE`](LICENSE).
+
+## How we fix
+
+**Root-cause fix, never a band-aid or a hack.** Before proposing a fix, and again before calling it done: name the
+cause in one sentence, check that the fix holds for every user, machine and vendor (no special-casing, nothing
+hardcoded for one case), and add the test that fails without it. A stopgap is allowed only when production is down:
+say it is one, and replace it in the same piece of work.
