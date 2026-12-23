@@ -34,6 +34,9 @@ pub struct AskRequest {
     pub sender_model_name: String,
     pub bundle_id: String,
     pub files: Vec<AskFile>,
+    /// Web links carried inline in `Items`. iOS may finish a link share with
+    /// the `/Ask` alone, so there is no `/Upload` to read them from.
+    pub links: Vec<String>,
 }
 
 /// One file descriptor inside an Ask request's `Files` array.
@@ -95,6 +98,74 @@ pub fn build_ask_response(cfg: &ReceiverConfig) -> Vec<u8> {
     buf
 }
 
+/// `true` for the only URL schemes we ever hand to the desktop opener.
+fn is_web_url(s: &str) -> bool {
+    let has_scheme = |p: &str| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    (has_scheme("http://") || has_scheme("https://"))
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Collect http(s) URLs from an `Items` value: plain strings, UTF-8 data, or
+/// plists nested in data.
+fn collect_links(value: &Value, depth: u8, out: &mut Vec<String>) {
+    if depth > 6 {
+        return;
+    }
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if is_web_url(s) && !out.iter().any(|u| u == s) {
+            out.push(s.to_string());
+        }
+    };
+    match value {
+        Value::String(s) => push(s),
+        Value::Data(d) if d.starts_with(b"bplist00") => {
+            if let Ok(v) = Value::from_reader(Cursor::new(d)) {
+                collect_links(&v, depth + 1, out);
+            }
+        }
+        Value::Data(d) => {
+            if let Ok(s) = std::str::from_utf8(d) {
+                push(s);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| collect_links(v, depth + 1, out)),
+        Value::Dictionary(d) => d.values().for_each(|v| collect_links(v, depth + 1, out)),
+        _ => {}
+    }
+}
+
+/// Read the web link out of a `.webloc` file (binary or XML plist).
+pub fn webloc_url(bytes: &[u8]) -> Option<String> {
+    let val = Value::from_reader(Cursor::new(bytes)).ok()?;
+    let url = val.as_dictionary()?.get("URL")?.as_string()?.trim();
+    is_web_url(url).then(|| url.to_string())
+}
+
+/// Describe an `/Ask` body by keys and types only, never values, so an unknown
+/// link layout can be diagnosed from the log without writing the link there.
+pub fn ask_shape(body: &[u8]) -> String {
+    fn shape(v: &Value, depth: u8) -> String {
+        match v {
+            Value::Dictionary(d) if depth < 4 => {
+                let f: Vec<_> =
+                    d.iter().map(|(k, v)| format!("{k}:{}", shape(v, depth + 1))).collect();
+                format!("{{{}}}", f.join(","))
+            }
+            Value::Array(a) if depth < 4 => {
+                let f: Vec<_> = a.iter().map(|v| shape(v, depth + 1)).collect();
+                format!("[{}]", f.join(","))
+            }
+            Value::String(s) => format!("str({})", s.len()),
+            Value::Data(d) => format!("data({})", d.len()),
+            Value::Integer(_) => "int".into(),
+            Value::Boolean(_) => "bool".into(),
+            _ => "other".into(),
+        }
+    }
+    Value::from_reader(Cursor::new(body)).map(|v| shape(&v, 0)).unwrap_or_default()
+}
+
 /// Parse a `/Ask` request body (binary or XML plist) into structured fields.
 pub fn parse_ask_request(body: &[u8]) -> Result<AskRequest, PlistError> {
     let val = Value::from_reader(Cursor::new(body)).map_err(|e| PlistError::Parse(e.to_string()))?;
@@ -130,6 +201,11 @@ pub fn parse_ask_request(body: &[u8]) -> Result<AskRequest, PlistError> {
         }
     }
 
+    let mut links = Vec::new();
+    if let Some(items) = dict.get("Items") {
+        collect_links(items, 0, &mut links);
+    }
+
     Ok(AskRequest {
         transfer_id,
         transfer_type,
@@ -137,6 +213,7 @@ pub fn parse_ask_request(body: &[u8]) -> Result<AskRequest, PlistError> {
         sender_model_name,
         bundle_id,
         files,
+        links,
     })
 }
 
@@ -294,5 +371,47 @@ mod tests {
         assert_eq!(req.files.len(), 3);
         assert_eq!(req.files[2].file_name, "c.txt");
         assert_eq!(req.files[2].file_size, 3);
+    }
+
+    fn ask_with_items(items: Vec<Value>) -> AskRequest {
+        let mut root = Dictionary::new();
+        root.insert("Items".into(), Value::Array(items));
+        let mut body = Vec::new();
+        Value::Dictionary(root).to_writer_binary(&mut body).unwrap();
+        parse_ask_request(&body).unwrap()
+    }
+
+    #[test]
+    fn ask_links_are_read_from_items_in_every_encoding() {
+        let url = "https://www.youtube.com/watch?v=abc";
+        let mut nested = Vec::new();
+        Value::Array(vec![Value::String(url.into())]).to_writer_binary(&mut nested).unwrap();
+        for item in [
+            Value::String(url.into()),
+            Value::Data(url.as_bytes().to_vec()),
+            Value::Data(nested),
+        ] {
+            assert_eq!(ask_with_items(vec![item]).links, vec![url.to_string()]);
+        }
+    }
+
+    #[test]
+    fn only_web_links_are_accepted() {
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "--help", "https://a b"] {
+            assert!(ask_with_items(vec![Value::String(bad.into())]).links.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn webloc_url_reads_binary_and_xml() {
+        let mut d = Dictionary::new();
+        d.insert("URL".into(), Value::String("https://youtu.be/abc".into()));
+        let v = Value::Dictionary(d);
+        let (mut bin, mut xml) = (Vec::new(), Vec::new());
+        v.to_writer_binary(&mut bin).unwrap();
+        v.to_writer_xml(&mut xml).unwrap();
+        assert_eq!(webloc_url(&bin).as_deref(), Some("https://youtu.be/abc"));
+        assert_eq!(webloc_url(&xml).as_deref(), Some("https://youtu.be/abc"));
+        assert_eq!(webloc_url(b"junk"), None);
     }
 }

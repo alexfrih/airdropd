@@ -326,6 +326,8 @@ fn handle_tls_connection(
     // only buffers reads.
     let mut reader = BufReader::with_capacity(64 * 1024, &mut tls);
     let mut served = 0usize;
+    // Links already shown from an /Ask, so a following .webloc is not shown twice.
+    let mut shown_links: Vec<String> = Vec::new();
     loop {
         // Read the next request on this (keep-alive) connection. A clean close
         // after we've already served ≥1 request is normal end-of-connection,
@@ -458,6 +460,20 @@ fn handle_tls_connection(
         if close_conn {
             let _ = reader.get_mut().sock.tcp().shutdown(std::net::Shutdown::Write);
         }
+        if req.path == "/Ask" && result.response.status == 200 {
+            if let Ok(ask) = crate::plist_impl::parse_ask_request(&req.body) {
+                for link in ask.links {
+                    info!("link received in Ask");
+                    notify_link_received(&sender_snapshot, &link);
+                    shown_links.push(link);
+                }
+                if shown_links.is_empty()
+                    && ask.files.iter().any(|f| f.file_type == "com.apple.web-internet-location")
+                {
+                    info!(shape = %crate::plist_impl::ask_shape(&req.body), "link share without an inline link");
+                }
+            }
+        }
         let mut saved_files: Vec<(PathBuf, usize)> = Vec::new();
         for f in &result.received_files {
             info!(file = %f.name, bytes = f.bytes.len(), "received file");
@@ -472,7 +488,17 @@ fn handle_tls_connection(
             }
         }
         if !saved_files.is_empty() {
-            if let Some(dir) = output_dir.as_ref() {
+            let link = match result.received_files.as_slice() {
+                [f] if f.name.to_ascii_lowercase().ends_with(".webloc") => {
+                    crate::plist_impl::webloc_url(&f.bytes)
+                }
+                _ => None,
+            };
+            if let Some(link) = link {
+                if !shown_links.contains(&link) {
+                    notify_link_received(&sender_snapshot, &link);
+                }
+            } else if let Some(dir) = output_dir.as_ref() {
                 notify_files_received(&sender_snapshot, dir, &saved_files);
             }
         }
@@ -972,8 +998,40 @@ fn notify_files_received(sender: &str, output_dir: &Path, saved_files: &[(PathBu
     } else {
         "--action=folder=Folder"
     };
-    let folder_target = output_dir.to_path_buf();
+    show_notification(
+        title,
+        body,
+        vec![
+            (open_action, "open", open_target.into_os_string()),
+            (folder_action, "folder", output_dir.as_os_str().to_owned()),
+        ],
+    );
+}
 
+/// Show a received web link; **Open** hands it to the default browser. Never
+/// opened unprompted: in `Everyone` mode any nearby device can send one.
+fn notify_link_received(sender: &str, link: &str) {
+    if cfg!(test) || std::env::var_os("LUFTLIFT_NO_NOTIFY").is_some() {
+        return;
+    }
+    let french = is_french_locale();
+    let title = match (sender.is_empty(), french) {
+        (false, _) => format!("AirDrop · {sender}"),
+        (true, true) => "AirDrop · Lien reçu".to_string(),
+        (true, false) => "AirDrop · Link received".to_string(),
+    };
+    let action = if french { "--action=open=Ouvrir" } else { "--action=open=Open" };
+    // Notification bodies are markup: a bare `&` in a URL would be dropped.
+    let body = link.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    show_notification(title, body, vec![(action, "open", link.into())]);
+}
+
+/// Show a desktop notification whose actions each open a path or URL.
+fn show_notification(
+    title: String,
+    body: String,
+    actions: Vec<(&'static str, &'static str, std::ffi::OsString)>,
+) {
     thread::spawn(move || {
         use std::process::{Command, Stdio};
         let Ok(mut child) = Command::new("notify-send")
@@ -981,9 +1039,8 @@ fn notify_files_received(sender: &str, output_dir: &Path, saved_files: &[(PathBu
                 "--app-name=AirDrop",
                 "--icon=airdropd",
                 "--expire-time=10000",
-                open_action,
-                folder_action,
             ])
+            .args(actions.iter().map(|(arg, _, _)| *arg))
             .arg(&title)
             .arg(&body)
             .stdin(Stdio::null())
@@ -1013,12 +1070,8 @@ fn notify_files_received(sender: &str, output_dir: &Path, saved_files: &[(PathBu
         if let Some(mut stdout) = child.stdout.take() {
             let _ = stdout.read_to_string(&mut chosen);
         }
-        let target = match chosen.trim() {
-            "open" => Some(open_target),
-            "folder" => Some(folder_target),
-            _ => None,
-        };
-        if let Some(path) = target {
+        let target = actions.into_iter().find(|(_, id, _)| *id == chosen.trim());
+        if let Some((_, _, path)) = target {
             if let Ok(mut opener) = Command::new("xdg-open")
                 .arg(&path)
                 .stdin(Stdio::null())
@@ -1985,6 +2038,7 @@ mod tests {
             sender_computer_name: "Alice's iPhone".into(),
             sender_model_name: "iPhone".into(),
             bundle_id: "com.apple.sharing".into(),
+            links: Vec::new(),
             files: vec![crate::plist_impl::AskFile {
                 file_name: "photo.jpg".into(),
                 file_type: "public.jpeg".into(),
